@@ -1,0 +1,18 @@
+providers:
+  - name: dummy-voice-fx
+    task: audio-to-audio
+    api: http://127.0.0.1:18765/audio-to-audio
+    parser: providers.dummy.DummyAudioToAudio
+    default_queries: "reverse=true&gain=0.8"
+
+  - name: dummy-tts
+    task: text-to-audio
+    api: http://127.0.0.1:18765/text-to-audio
+    parser: providers.dummy.DummyTextToAudio
+    default_params: {sample_rate: 16000, word_seconds: 0.18}
+
+  - name: dummy-asr
+    task: audio-to-text
+    api: http://127.0.0.1:18765/audio-to-text
+    parser: providers.dummy.DummyAudioToText
+    default_queries: "language=en&uppercase=false"

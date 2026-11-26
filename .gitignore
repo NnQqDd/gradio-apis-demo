@@ -1,0 +1,10 @@
+__pycache__/
+.venv/
+.temp/
+.gradio/
+*.extra.*
+extra.*
+*.extra
+*.temp.*
+temp.*
+*.temp

@@ -1,0 +1,7 @@
+gradio>=5
+requests
+pyyaml
+# Used only by dummy_server.py
+numpy
+soundfile
+python-multipart
