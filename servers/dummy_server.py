@@ -3,6 +3,7 @@
     POST /audio-to-text   multipart file            -> {"text": "..."}
     POST /text-to-audio   form text                 -> audio/wav bytes (one beep per word)
     POST /audio-to-audio  multipart file            -> {"audio": <base64 wav>, "format": "wav"}
+    POST /anything        any number of file, text  -> {"outputs": [{"label": ..., "audio" or "text": ...}, ...]}
 
 Start it separately with ``python servers/dummy_server.py`` (port 18765, as in config.yaml).
 """
@@ -40,8 +41,7 @@ async def read_request(request: Request) -> tuple[dict, dict]:
     return form, {**form, **request.query_params}
 
 
-async def read_audio(form: dict) -> tuple[np.ndarray, int]:
-    upload = form.get("file")
+async def read_audio(upload) -> tuple[np.ndarray, int]:
     if upload is None or isinstance(upload, str):
         raise HTTPException(422, "Send the audio as multipart field 'file'.")
     try:
@@ -56,10 +56,14 @@ def wav_bytes(samples: np.ndarray, sample_rate: int) -> bytes:
     return buffer.getvalue()
 
 
+def audio_json(samples: np.ndarray, sample_rate: int) -> dict:
+    return {"audio": base64.b64encode(wav_bytes(samples, sample_rate)).decode(), "format": "wav"}
+
+
 @app.post("/audio-to-text")
 async def audio_to_text(request: Request):
     form, options = await read_request(request)
-    samples, sample_rate = await read_audio(form)
+    samples, sample_rate = await read_audio(form.get("file"))
     peak = float(np.abs(samples).max()) if samples.size else 0.0
     text = (
         f"Dummy transcript: {len(samples) / sample_rate:.2f} s of audio, {sample_rate} Hz, "
@@ -89,12 +93,27 @@ async def text_to_audio(request: Request):
 @app.post("/audio-to-audio")
 async def audio_to_audio(request: Request):
     form, options = await read_request(request)
-    samples, sample_rate = await read_audio(form)
+    samples, sample_rate = await read_audio(form.get("file"))
     gain = number(options.get("gain", 1.0), "gain", 0, 10)
     if flag(options.get("reverse", "")):
         samples = samples[::-1]
     samples = np.clip(samples * gain, -1.0, 1.0)
-    return {"audio": base64.b64encode(wav_bytes(samples, sample_rate)).decode(), "format": "wav"}
+    return audio_json(samples, sample_rate)
+
+
+@app.post("/anything")
+async def anything(request: Request):
+    """Each audio comes back reversed and each text in capitals, then a summary."""
+    form = await request.form()
+    files, texts = form.getlist("file"), form.getlist("text")
+    outputs, seconds = [], 0.0
+    for i, upload in enumerate(files, 1):
+        samples, sample_rate = await read_audio(upload)
+        seconds += len(samples) / sample_rate
+        outputs.append({"label": f"Audio {i}, reversed", **audio_json(samples[::-1], sample_rate)})
+    outputs += [{"label": f"Text {i}, in capitals", "text": text.upper()} for i, text in enumerate(texts, 1)]
+    summary = f"{len(files)} audio(s), {seconds:.2f} s in total, and {len(texts)} text(s)."
+    return {"outputs": [*outputs, {"label": "Summary", "text": summary}]}
 
 
 if __name__ == "__main__":

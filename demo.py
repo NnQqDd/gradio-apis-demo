@@ -1,33 +1,31 @@
-"""General Gradio demo for audio-to-audio, text-to-audio and audio-to-text APIs.
+"""General Gradio demo for APIs that take and return any number of audios and texts.
 
 Run::
 
     .venv/bin/python demo.py            # http://127.0.0.1:7860
 
-Providers come from config.yaml (see the comments there). Each tab lists the
-providers whose ``task`` matches it. Picking a provider prefills "queries" (a
-URL query string) and "parameters" (a JSON object sent as form fields) with its
-defaults; the provider's parser class sends the request and returns the bare
-text or audio. See providers/providers.py for the parser interface.
+Providers come from config.yaml (see the comments there). Picking one prefills
+"queries" (a URL query string) and "parameters" (a JSON object sent as form
+fields) with its defaults. The inputs start empty and are added one by one; the
+provider's parser class sends them and returns what to show, in order. See
+providers/providers.py for the parser interface.
 """
 
 import argparse
 import importlib
 import json
 import os
+import uuid
+from functools import partial
 from pathlib import Path
 
 import gradio as gr
 import requests
 import yaml
 
+from providers.providers import Item, kind
+
 ROOT = Path(__file__).resolve().parent
-# task -> (input modality, output modality)
-TASKS = {
-    "audio-to-audio": ("audio", "audio"),
-    "text-to-audio": ("text", "audio"),
-    "audio-to-text": ("audio", "text"),
-}
 
 
 def load_config(path: Path) -> dict:
@@ -40,14 +38,12 @@ def load_config(path: Path) -> dict:
         where = f"{path}: provider #{index}"
         if not isinstance(provider, dict):
             raise SystemExit(f"{where} must be a mapping.")
-        for key in ("name", "task", "api", "parser"):
+        for key in ("name", "api", "parser"):
             if not isinstance(provider.get(key), str) or not provider[key].strip():
                 raise SystemExit(f"{where} needs a non-empty string '{key}'.")
-        if provider["task"] not in TASKS:
-            raise SystemExit(f"{where}: task must be one of {', '.join(TASKS)}.")
-        if (provider["task"], provider["name"]) in seen:
-            raise SystemExit(f"{where}: duplicate name '{provider['name']}' for {provider['task']}.")
-        seen.add((provider["task"], provider["name"]))
+        if provider["name"] in seen:
+            raise SystemExit(f"{where}: duplicate name '{provider['name']}'.")
+        seen.add(provider["name"])
         if not isinstance(provider.get("default_params") or {}, dict):
             raise SystemExit(f"{where}: default_params must be a mapping.")
         provider["parser_class"] = load_parser(provider["parser"], where)
@@ -69,6 +65,11 @@ def default_queries(provider: dict) -> str:
     return str(provider.get("default_queries") or "")
 
 
+def usage(provider: dict) -> str:
+    text = str(provider.get("usage") or "")
+    return f"**Inputs:** {text}" if text else ""
+
+
 def default_params(provider: dict) -> str:
     params = provider.get("default_params") or {}
     return json.dumps(params, ensure_ascii=False) if params else ""
@@ -84,65 +85,89 @@ def parse_params(text: str) -> dict:
     return params
 
 
-def modality(kind: str, label: str, interactive: bool):
-    if kind == "text":
-        return gr.Textbox(label=label, lines=6, interactive=interactive)
-    if interactive:
-        return gr.Audio(label=label, type="filepath", sources=["upload", "microphone"])
-    return gr.Audio(label=label, type="filepath", interactive=False)
-
-
-def build_tab(task: str, providers: list[dict]) -> None:
-    source_kind, target_kind = TASKS[task]
-    if not providers:
-        gr.Markdown(f"No provider with `task: {task}` in the config.")
-        return
-    by_name = {provider["name"]: provider for provider in providers}
-    first = providers[0]
-
-    with gr.Row():
-        provider = gr.Dropdown(
-            label="provider", choices=list(by_name), value=first["name"],
-            interactive=True, allow_custom_value=False, scale=1,
-        )
-        token = gr.Textbox(label="token", type="password", placeholder="Optional API token", scale=2)
-    queries = gr.Textbox(label="queries", value=default_queries(first), placeholder="key=value&other=value")
-    params = gr.Textbox(label="parameters", value=default_params(first), placeholder='{"key": "value"}')
-    with gr.Row():
-        source = modality(source_kind, f"{source_kind.capitalize()} input", interactive=True)
-    button = gr.Button("Process", variant="primary")
-    with gr.Row():
-        target = modality(target_kind, f"{target_kind.capitalize()} output", interactive=False)
-
-    def select_provider(name: str):
-        return default_queries(by_name[name]), default_params(by_name[name])
-
-    def process(name: str, token: str, queries: str, params: str, value: str | None):
-        try:
-            if name not in by_name:
-                raise ValueError(f"Unknown provider: {name}.")
-            if not value or not value.strip():
-                raise ValueError(f"Provide {source_kind} input before clicking Process.")
-            if source_kind == "audio" and not Path(value).is_file():
-                raise ValueError("The audio input file is missing; upload it again.")
-            chosen = by_name[name]
-            parser = chosen["parser_class"](api=chosen["api"], token=token or "")
-            return parser(value, queries.strip(), parse_params(params))
-        except (ValueError, OSError, requests.RequestException) as exc:
-            raise gr.Error(str(exc)) from exc
-
-    provider.change(select_provider, inputs=[provider], outputs=[queries, params], queue=False)
-    button.click(
-        process, inputs=[provider, token, queries, params, source], outputs=target,
-        api_name=task.replace("-", "_"),
-    )
+def labelled(returned: Item | list[Item] | dict[str, Item]) -> list[tuple[str, Item]]:
+    """What a parser returned, as (label, item) pairs."""
+    if isinstance(returned, dict):
+        pairs = [(str(label), item) for label, item in returned.items()]
+    else:
+        items = returned if isinstance(returned, (list, tuple)) else [returned]
+        pairs = [(f"Output {i}", item) for i, item in enumerate(items, 1)]
+    for label, item in pairs:
+        if not isinstance(item, Item):
+            raise ValueError(f"{label}: a parser must return Path (audio) or str (text), not {type(item).__name__}.")
+    return pairs
 
 
 def build_demo(config: dict) -> gr.Blocks:
+    by_name = {provider["name"]: provider for provider in config["providers"]}
+    first = config["providers"][0]
+
+    def select_provider(name: str):
+        return usage(by_name[name]), default_queries(by_name[name]), default_params(by_name[name])
+
+    def process(kinds: list[str], name: str, token: str, queries: str, params: str, *values: str | None):
+        yield []  # the last results must not stay next to an error
+        try:
+            inputs = []
+            for i, (input_kind, value) in enumerate(zip(kinds, values), 1):
+                if not value or not value.strip():
+                    raise ValueError(f"Input {i} is empty.")
+                inputs.append(Path(value) if input_kind == "audio" else value)
+            chosen = by_name[name]
+            parser = chosen["parser_class"](api=chosen["api"], token=token or "")
+            yield labelled(parser(inputs, queries.strip(), parse_params(params)))
+        except (ValueError, OSError, requests.RequestException) as exc:
+            raise gr.Error(str(exc)) from exc
+
     with gr.Blocks(title="Audio / text API demo") as demo:
-        for task in TASKS:
-            with gr.Tab(task):
-                build_tab(task, [p for p in config["providers"] if p["task"] == task])
+        fields = gr.State([])  # (id, kind) of every input
+        results = gr.State([])  # (label, item) of every output
+
+        with gr.Row():
+            provider = gr.Dropdown(
+                label="provider", choices=list(by_name), value=first["name"],
+                interactive=True, allow_custom_value=False, scale=1,
+            )
+            token = gr.Textbox(label="token", type="password", placeholder="Optional API token", scale=2)
+        queries = gr.Textbox(label="queries", value=default_queries(first), placeholder="key=value&other=value")
+        params = gr.Textbox(label="parameters", value=default_params(first), placeholder='{"key": "value"}')
+        needs = gr.Markdown(usage(first))
+        provider.change(select_provider, provider, [needs, queries, params], queue=False)
+
+        with gr.Row():
+            # a new id each time, so that an input added after a removal starts empty
+            gr.Button("Add audio").click(lambda f: [*f, (uuid.uuid4().hex, "audio")], fields, fields)
+            gr.Button("Add text").click(lambda f: [*f, (uuid.uuid4().hex, "text")], fields, fields)
+            gr.Button("Remove last").click(lambda f: f[:-1], fields, fields)
+
+        @gr.render(inputs=fields)
+        def show_inputs(current: list[tuple[str, str]]):
+            if not current:
+                return
+            boxes = []
+            # In a column of their own: otherwise the next input takes the place of the button, and the page gives it
+            # the button's value, "Process". The keys keep what was entered when others are added.
+            with gr.Column(key="inputs"):
+                for i, (key, input_kind) in enumerate(current, 1):
+                    if input_kind == "audio":
+                        boxes.append(gr.Audio(
+                            label=f"{i}. audio", type="filepath", sources=["upload", "microphone"], key=key,
+                        ))
+                    else:
+                        boxes.append(gr.Textbox(label=f"{i}. text", lines=3, key=key))
+            kinds = [input_kind for _, input_kind in current]
+            gr.Button("Process", variant="primary", key="process").click(
+                partial(process, kinds), [provider, token, queries, params, *boxes], results,
+            )
+
+        @gr.render(inputs=results)
+        def show_results(pairs: list[tuple[str, Item]]):
+            for label, item in pairs:
+                if kind(item) == "audio":
+                    gr.Audio(item, label=label, interactive=False)
+                else:
+                    gr.Textbox(item, label=label, lines=3, interactive=False)
+
     return demo.queue()
 
 

@@ -1,7 +1,7 @@
-gradio>=5
+gradio>=6.32
 requests
 pyyaml
-# Used only by dummy_server.py
+# Used only by servers/dummy_server.py
 numpy
 soundfile
 python-multipart

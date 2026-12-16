@@ -1,18 +1,24 @@
+# name, api and parser are required. usage, default_queries and default_params are optional.
 providers:
+  - name: dummy-anything
+    usage: "Any number of audios and texts, in any order."
+    api: http://127.0.0.1:18765/anything
+    parser: providers.dummy.DummyAnything
+
   - name: dummy-voice-fx
-    task: audio-to-audio
+    usage: "1. audio"
     api: http://127.0.0.1:18765/audio-to-audio
     parser: providers.dummy.DummyAudioToAudio
     default_queries: "reverse=true&gain=0.8"
 
   - name: dummy-tts
-    task: text-to-audio
+    usage: "1. text to speak"
     api: http://127.0.0.1:18765/text-to-audio
     parser: providers.dummy.DummyTextToAudio
     default_params: {sample_rate: 16000, word_seconds: 0.18}
 
   - name: dummy-asr
-    task: audio-to-text
+    usage: "1. audio to transcribe"
     api: http://127.0.0.1:18765/audio-to-text
     parser: providers.dummy.DummyAudioToText
     default_queries: "language=en&uppercase=false"
